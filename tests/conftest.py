@@ -35,3 +35,11 @@ def auth_headers(client):
     assert res.status_code == 200
     token = res.json()["token"]
     return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture()
+def colorist_headers(client):
+    res = client.post("/api/auth/login", json={"username": "colorist02", "password": "colorist02"})
+    assert res.status_code == 200
+    token = res.json()["token"]
+    return {"Authorization": f"Bearer {token}"}

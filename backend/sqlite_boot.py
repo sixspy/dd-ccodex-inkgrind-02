@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Generator, Iterable
 
 _CONN_LOCK = threading.Lock()
-_SCHEMA_VERSION = 4
+_SCHEMA_VERSION = 5
 
 DEFAULT_DB = os.environ.get(
     "INKGRIND_DB",
@@ -120,6 +120,23 @@ DDL_STATEMENTS: tuple[str, ...] = (
         delta_e REAL,
         compared_at TEXT,
         approved INTEGER NOT NULL DEFAULT 0,
+        FOREIGN KEY (lot_id) REFERENCES ink_lots(id)
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS swatch_supplements (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        lot_id INTEGER NOT NULL,
+        target_l REAL NOT NULL,
+        target_a REAL NOT NULL,
+        target_b REAL NOT NULL,
+        measured_l REAL,
+        measured_a REAL,
+        measured_b REAL,
+        delta_e REAL,
+        approved INTEGER NOT NULL DEFAULT 0,
+        note TEXT,
+        created_at TEXT NOT NULL,
         FOREIGN KEY (lot_id) REFERENCES ink_lots(id)
     );
     """,

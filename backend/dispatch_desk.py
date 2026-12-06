@@ -19,6 +19,12 @@ def _now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def assert_lock_before_schedule(lot: dict[str, Any]) -> None:
+    """锁定未成不得排产：配方未锁定（或锁定未生效）的批次禁止调度动作。"""
+    if not lot.get("formula_locked") or not lot.get("lock_effective_at"):
+        raise HTTPException(status_code=422, detail="配方锁定未成，禁止排产")
+
+
 @router.get("/queue")
 def dispatch_queue(
     user: dict[str, Any] = Depends(require_user),
@@ -30,7 +36,7 @@ def dispatch_queue(
         SELECT l.*, d.schedulable, d.marked_retail, d.priority, d.window_start, d.window_end
         FROM ink_lots l
         JOIN dispatch_slots d ON d.lot_id = l.id
-        WHERE l.board_column='可调度' OR d.schedulable=1
+        WHERE (l.board_column='可调度' OR d.schedulable=1) AND l.formula_locked=1
         ORDER BY d.priority ASC, l.updated_at DESC
         """,
     )
@@ -67,6 +73,7 @@ def mark_retail(
     lot = fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (body.lot_id,))
     if not lot:
         raise HTTPException(status_code=404, detail="批次不存在")
+    assert_lock_before_schedule(lot)
     try:
         assert_trial_not_marked_retail(lot, body.mark_retail)
     except TrialRetailError as exc:
@@ -98,6 +105,10 @@ def set_priority(
     user: dict[str, Any] = Depends(require_user),
     db: Database = Depends(get_database),
 ) -> dict[str, Any]:
+    lot = fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (body.lot_id,))
+    if not lot:
+        raise HTTPException(status_code=404, detail="批次不存在")
+    assert_lock_before_schedule(lot)
     db.conn.execute(
         "UPDATE dispatch_slots SET priority=? WHERE lot_id=?",
         (body.priority, body.lot_id),

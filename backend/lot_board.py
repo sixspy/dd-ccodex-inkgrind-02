@@ -11,7 +11,12 @@ from pydantic import BaseModel, Field
 from backend.auth_session import require_user
 from backend.cut_stubs.fineness_block_release import FinenessGateError, assert_fineness_before_release
 from backend.cut_stubs.release_dual_stamp import DualStampError, assert_dual_stamp_on_release
-from backend.cut_stubs.swatch_before_lock import SwatchLockGateError
+from backend.cut_stubs.swatch_before_lock import (
+    LOCK_WRITE_MUTEX,
+    SwatchLockGateError,
+    assert_swatch_before_formula_lock,
+    lock_formula_atomic,
+)
 from backend.sqlite_boot import (
     BOARD_COLUMNS,
     Database,
@@ -209,11 +214,26 @@ def advance_lot(
             assert_dual_stamp_on_release(lot)
         if target == "已锁定配方" and not lot["formula_locked"]:
             sw = fetch_one(db.conn, "SELECT * FROM swatch_board WHERE lot_id=?", (lot_id,))
-            if not sw or not sw.get("approved"):
-                raise SwatchLockGateError("色样未比对，禁止进入已锁定配方栏")
+            assert_swatch_before_formula_lock(lot, sw)
     except (FinenessGateError, DualStampError, SwatchLockGateError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     now = _now()
+    if target == "已锁定配方" and not lot["formula_locked"]:
+        # 甲路径同一写径：列迁移与正式锁定行同笔落库，禁止两套落库叠在同一配方上
+        with LOCK_WRITE_MUTEX:
+            with db.transaction() as conn:
+                landed = lock_formula_atomic(
+                    conn,
+                    lot_id,
+                    effective_at=now,
+                    now=now,
+                    actor=user["username"],
+                    from_column=current,
+                    audit_detail="看板移栏",
+                )
+                if not landed:
+                    raise HTTPException(status_code=409, detail="配方锁定落笔冲突，请刷新后重试")
+        return lot_card(db.conn, lot_id)
     db.conn.execute(
         "UPDATE ink_lots SET board_column=?, updated_at=? WHERE id=?",
         (target, now, lot_id),

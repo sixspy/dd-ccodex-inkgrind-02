@@ -10,7 +10,13 @@ from pydantic import BaseModel, Field
 
 from backend.auth_session import require_user
 from backend.cut_stubs.slurry_barrel_source import BarrelSourceError, assert_barrel_base_ink_matches
-from backend.cut_stubs.swatch_before_lock import SwatchLockGateError, assert_swatch_before_formula_lock, swatch_delta_e
+from backend.cut_stubs.swatch_before_lock import (
+    LOCK_WRITE_MUTEX,
+    SwatchLockGateError,
+    assert_swatch_before_formula_lock,
+    lock_formula_atomic,
+    swatch_delta_e,
+)
 from backend.cut_stubs.wrong_tint_reversal import TintCorrectionError, assert_correction_mode_chosen
 from backend.sqlite_boot import Database, fetch_one, get_database
 
@@ -46,6 +52,31 @@ def compare_swatch(
     )
     approved = delta <= 1.2
     now = _now()
+    if lot["formula_locked"]:
+        # 锁定册已落笔：色差回传只能补票，不得回写已比对结论
+        db.conn.execute(
+            """
+            INSERT INTO swatch_supplements(
+                lot_id,target_l,target_a,target_b,measured_l,measured_a,measured_b,
+                delta_e,approved,note,created_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                body.lot_id,
+                body.target_l,
+                body.target_a,
+                body.target_b,
+                body.measured_l,
+                body.measured_a,
+                body.measured_b,
+                delta,
+                1 if approved else 0,
+                "锁定后回传色差·补票",
+                now,
+            ),
+        )
+        db.conn.commit()
+        return {"supplementary": True, "approved": approved, "delta_e": delta, "lot_id": body.lot_id}
     existing = fetch_one(db.conn, "SELECT id FROM swatch_board WHERE lot_id=?", (body.lot_id,))
     if existing:
         db.conn.execute(
@@ -115,23 +146,32 @@ def lock_formula(
     user: dict[str, Any] = Depends(require_user),
     db: Database = Depends(get_database),
 ) -> dict[str, Any]:
-    lot = fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (body.lot_id,))
-    sw = fetch_one(db.conn, "SELECT * FROM swatch_board WHERE lot_id=?", (body.lot_id,))
-    if not lot:
-        raise HTTPException(status_code=404, detail="批次不存在")
-    try:
-        assert_swatch_before_formula_lock(lot, sw)
-    except SwatchLockGateError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    now = _now()
-    effective = now if body.effective_immediately else None
-    db.conn.execute(
-        """
-        UPDATE ink_lots SET formula_locked=1, lock_effective_at=?, board_column=?, updated_at=? WHERE id=?
-        """,
-        (effective, "已锁定配方", now, body.lot_id),
-    )
-    db.conn.commit()
+    # 互斥串行化「读判定 + 原子落笔」，两名调色员不得双双成功
+    with LOCK_WRITE_MUTEX:
+        lot = fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (body.lot_id,))
+        if not lot:
+            raise HTTPException(status_code=404, detail="批次不存在")
+        if lot["formula_locked"]:
+            raise HTTPException(status_code=409, detail="配方已锁定，禁止重复落笔")
+        sw = fetch_one(db.conn, "SELECT * FROM swatch_board WHERE lot_id=?", (body.lot_id,))
+        try:
+            assert_swatch_before_formula_lock(lot, sw)
+        except SwatchLockGateError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        now = _now()
+        effective = now if body.effective_immediately else None
+        # 甲路径：锁定与比对结论并入同一数据库事务，原子落笔
+        with db.transaction() as conn:
+            landed = lock_formula_atomic(
+                conn,
+                body.lot_id,
+                effective_at=effective,
+                now=now,
+                actor=user["username"],
+                from_column=lot["board_column"],
+            )
+            if not landed:
+                raise HTTPException(status_code=409, detail="配方锁定落笔冲突，请刷新后重试")
     return fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (body.lot_id,))
 
 
